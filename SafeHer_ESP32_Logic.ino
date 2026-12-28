@@ -1,125 +1,199 @@
-/* 
-  SafeHer - ESP32 Fall & Panic Detector (True GSM Version)
-  Quick summary: Uses an MPU6050 to detect a heavy impact, cross-checks it with 
-  a pulse sensor spike to prevent false alarms, and uses a SIM800L module to 
-  fire off a direct SMS over the 2G cellular network via AT commands.
+/*
+  SafeHer v0.2 - ESP32 Fall & Panic Detector (Non-Blocking + BPM + GPS Template)
+  ------------------------------------------------------------------------------
+  Key upgrades over v0.1:
+  1. Non-blocking millis() loop (no delay(50) stalling sensor sampling).
+  2. Basic peak-detection BPM estimation + rolling baseline delta
+     (replaces raw analogRead > 2500 noise check).
+  3. GPS Google Maps link support in SOS SMS (graceful fallback message if
+     no GPS fix is available yet).
+  4. Cleaner configurable constants for easier field calibration & TinyML migration.
+
+  Note: v0.3 roadmap replaces threshold logic with an Edge Impulse / TinyML
+  model trained on labeled motion + PPG datasets.
 */
 
 #include <Wire.h>
 #include <Adafruit_MPU6050.h>
 #include <Adafruit_Sensor.h>
 
-// --- Hardware Serial for SIM800L ---
-// Using ESP32 UART2 so we don't interfere with the main USB serial monitor
-#define SIM800_RX_PIN 16 // Connect to SIM800L TX
-#define SIM800_TX_PIN 17 // Connect to SIM800L RX
+// --- Hardware Serial for SIM800L (UART2) ---
+#define SIM800_RX_PIN 16  // Connect to SIM800L TX
+#define SIM800_TX_PIN 17  // Connect to SIM800L RX
 HardwareSerial sim800(2);
 
+// --- Optional GPS Config (Set HAS_GPS to true once NEO-6M is wired) ---
+// If wired, connect GPS TX to ESP32 Serial1 RX pin below and parse NMEA sentences.
+const bool HAS_GPS = false;
+String lastGpsLat = "";   // e.g., "12.8230"
+String lastGpsLng = "";   // e.g., "80.0444"
+
 // --- Phone Number Config ---
-// Add your country code (e.g., +91 for India)
-String destPhone = "+91XXXXXXXXXX"; 
+// Replace with emergency contact number (include country code, e.g., +91...)
+const char* DEST_PHONE = "+91XXXXXXXXXX";
 
 // --- Hardware Pins ---
-#define VIB_MOTOR_PIN 12
+#define VIB_MOTOR_PIN    12
 #define PULSE_SENSOR_PIN 34
 
 Adafruit_MPU6050 mpu;
 
-// --- Thresholds & Timers ---
-const float FALL_THRESHOLD = 25.0;         // Impact threshold (m/s^2)
-const int PULSE_STRESS_THRESHOLD = 2500;   // Pulse reading for stress spike
+// --- Motion & Alert Thresholds ---
+const float FALL_THRESHOLD_MS2 = 25.0f;          // High-force impact threshold (m/s^2)
+const unsigned long COOLDOWN_PERIOD_MS = 30000;  // 30s cooldown to prevent SMS spam
+const unsigned long SAMPLE_INTERVAL_MS = 20;     // 50 Hz sampling (non-blocking)
+
+// --- BPM Estimation Parameters (Peak Detection) ---
+const int PULSE_PEAK_THRESHOLD = 2200;           // Calibrate to your sensor's resting midpoint
+const unsigned long MIN_BEAT_INTERVAL_MS = 300;  // Max ~200 BPM
+const unsigned long MAX_BEAT_INTERVAL_MS = 1800; // Min ~33 BPM
+const float BPM_SPIKE_DELTA = 20.0f;             // BPM jump above rolling baseline
+const float FALLBACK_STRESS_BPM = 110.0f;        // Absolute stress BPM threshold
+
+// --- Runtime State ---
+unsigned long lastSampleTime = 0;
 unsigned long lastAlertTime = 0;
-const unsigned long COOLDOWN_PERIOD = 30000; // 30 sec cooldown so we don't spam texts
+unsigned long lastBeatTime = 0;
+bool pulseAboveThreshold = false;
+
+float currentBpm = 75.0f;
+float baselineBpm = 75.0f;
+bool hasValidBpm = false;
+
+// Non-blocking haptic buzz state
+bool buzzActive = false;
+unsigned long buzzEndTime = 0;
 
 void setup() {
   Serial.begin(115200);
-  
-  // Fire up the SIM800L Serial connection at 9600 baud
   sim800.begin(9600, SERIAL_8N1, SIM800_RX_PIN, SIM800_TX_PIN);
-  
+
   pinMode(VIB_MOTOR_PIN, OUTPUT);
   digitalWrite(VIB_MOTOR_PIN, LOW);
 
-  // Initialize the MPU6050
   if (!mpu.begin()) {
-    Serial.println("Couldn't find MPU6050 chip. Check wiring!");
-    while (1) { delay(10); } 
+    Serial.println("[ERR] MPU6050 not found. Check I2C wiring!");
+    while (1) { delay(10); }
   }
-  Serial.println("MPU6050 ready.");
+
   mpu.setAccelerometerRange(MPU6050_RANGE_4_G);
   mpu.setFilterBandwidth(MPU6050_BAND_21_HZ);
+  Serial.println("[OK] MPU6050 ready.");
 
-  // Give the SIM800L a few seconds to find a cell tower on boot
-  Serial.println("Waiting for SIM800L to latch onto the network...");
-  delay(5000); 
-  
-  // Quick buzz on startup to confirm it's ready to go
-  triggerBuzz(800); 
-  Serial.println("SafeHer system is online and armed.");
+  Serial.println("[*] Allowing SIM800L time to latch onto cellular network...");
+  delay(5000);
+
+  startBuzz(800);
+  Serial.println("[OK] SafeHer v0.2 armed.");
 }
 
 void loop() {
-  sensors_event_t a, g, temp;
-  mpu.getEvent(&a, &g, &temp);
+  unsigned long now = millis();
 
-  // Calculate total impact force across X, Y, Z
-  float totalAccel = sqrt(pow(a.acceleration.x, 2) + 
-                          pow(a.acceleration.y, 2) + 
-                          pow(a.acceleration.z, 2));
-
-  int currentPulse = analogRead(PULSE_SENSOR_PIN);
-
-  // Check for big impact + ensure cooldown has passed
-  if (totalAccel > FALL_THRESHOLD && (millis() - lastAlertTime > COOLDOWN_PERIOD)) {
-    Serial.println("\n[!] Big impact detected!");
-    Serial.print("Force: "); Serial.println(totalAccel);
-    Serial.print("Pulse reading: "); Serial.println(currentPulse);
-    
-    // Check pulse sensor to filter out false positives
-    if (currentPulse > PULSE_STRESS_THRESHOLD) {
-      Serial.println("[!] Confirmed with pulse data. Triggering alert!");
-      
-      triggerBuzz(1500); // Silent haptic feedback for user
-      sendRealSMS();
-      
-      lastAlertTime = millis(); // Reset cooldown timer
-    } else {
-      Serial.println("[i] Impact detected, but pulse looks normal. Treating as false alarm.");
-    }
+  // Keep haptic buzz non-blocking
+  if (buzzActive && now >= buzzEndTime) {
+    digitalWrite(VIB_MOTOR_PIN, LOW);
+    buzzActive = false;
   }
 
-  delay(50); // Small delay to keep things running smoothly
+  // Sample IMU & Pulse at fixed 50 Hz rate
+  if (now - lastSampleTime < SAMPLE_INTERVAL_MS) {
+    return;
+  }
+  lastSampleTime = now;
+
+  // 1. Update BPM estimate via peak detection
+  updateBpm(analogRead(PULSE_SENSOR_PIN), now);
+
+  // 2. Read accelerometer magnitude
+  sensors_event_t a, g, temp;
+  mpu.getEvent(&a, &g, &temp);
+  float totalAccel = sqrtf(
+    a.acceleration.x * a.acceleration.x +
+    a.acceleration.y * a.acceleration.y +
+    a.acceleration.z * a.acceleration.z
+  );
+
+  // 3. Dual-gate check: physical impact + physiological stress
+  if (totalAccel > FALL_THRESHOLD_MS2 && (now - lastAlertTime > COOLDOWN_PERIOD_MS)) {
+    bool bpmSpike = hasValidBpm &&
+                    ((currentBpm - baselineBpm >= BPM_SPIKE_DELTA) ||
+                     (currentBpm >= FALLBACK_STRESS_BPM));
+
+    Serial.println("\n[!] High impact detected!");
+    Serial.printf("    Accel: %.2f m/s^2 | BPM: %.1f | Baseline: %.1f\n",
+                  totalAccel, currentBpm, baselineBpm);
+
+    if (bpmSpike) {
+      Serial.println("[!] Biometric stress confirmed. Dispatching silent alert!");
+      startBuzz(1500);
+      sendAlertSMS(totalAccel, currentBpm);
+      lastAlertTime = now;
+    } else {
+      Serial.println("[i] Impact ignored: BPM stayed near baseline (likely drop/bump).");
+    }
+  }
 }
 
-// --- Helper Functions ---
+void updateBpm(int rawSignal, unsigned long now) {
+  if (rawSignal > PULSE_PEAK_THRESHOLD && !pulseAboveThreshold) {
+    pulseAboveThreshold = true;
+    unsigned long beatInterval = now - lastBeatTime;
 
-void triggerBuzz(int durationMs) {
+    if (beatInterval >= MIN_BEAT_INTERVAL_MS && beatInterval <= MAX_BEAT_INTERVAL_MS) {
+      float instantBpm = 60000.0f / (float)beatInterval;
+      if (!hasValidBpm) {
+        currentBpm = instantBpm;
+        baselineBpm = instantBpm;
+        hasValidBpm = true;
+      } else {
+        // Exponential smoothing for current BPM and slower drift for resting baseline
+        currentBpm = 0.7f * currentBpm + 0.3f * instantBpm;
+        baselineBpm = 0.98f * baselineBpm + 0.02f * instantBpm;
+      }
+    }
+    lastBeatTime = now;
+  } else if (rawSignal < (PULSE_PEAK_THRESHOLD - 150)) {
+    // Simple hysteresis to avoid double-counting noise around the peak
+    pulseAboveThreshold = false;
+  }
+}
+
+void startBuzz(unsigned long durationMs) {
   digitalWrite(VIB_MOTOR_PIN, HIGH);
-  delay(durationMs);
-  digitalWrite(VIB_MOTOR_PIN, LOW);
+  buzzActive = true;
+  buzzEndTime = millis() + durationMs;
 }
 
-void sendRealSMS() {
-  Serial.println("[*] Waking up SIM module...");
-  
-  // 1. Set SIM800L to Text Mode
-  sim800.println("AT+CMGF=1"); 
-  delay(1000);
+String buildAlertMessage(float accelMs2, float bpm) {
+  String msg = "SAFEHER ALERT: Impact + stress detected (";
+  msg += String(accelMs2, 1) + " m/s^2, " + String(bpm, 0) + " BPM). ";
 
-  // 2. Pass the destination phone number
+  if (HAS_GPS && lastGpsLat.length() > 0 && lastGpsLng.length() > 0) {
+    msg += "Location: https://maps.google.com/?q=" + lastGpsLat + "," + lastGpsLng;
+  } else {
+    msg += "GPS fix unavailable - check last known location / call immediately.";
+  }
+  return msg;
+}
+
+void sendAlertSMS(float accelMs2, float bpm) {
+  String message = buildAlertMessage(accelMs2, bpm);
+  Serial.println("[*] Sending SMS via SIM800L...");
+  Serial.println("    Body: " + message);
+
+  sim800.println("AT+CMGF=1");
+  delay(500);
+
   sim800.print("AT+CMGS=\"");
-  sim800.print(destPhone);
+  sim800.print(DEST_PHONE);
   sim800.println("\"");
-  delay(1000);
+  delay(500);
 
-  // 3. Write the actual text message body
-  sim800.print("SAFEHER ALERT: Severe fall detected! Need immediate assistance.");
+  sim800.print(message);
   delay(100);
+  sim800.write(26); // CTRL+Z to transmit
+  delay(3000);
 
-  // 4. Send CTRL+Z (ASCII 26) to tell the module we are done typing and to send it
-  sim800.write(26);
-  
-  // Give the module time to dispatch it to the cell tower
-  delay(3000); 
-  Serial.println("[+] AT Command dispatched. Check your phone!");
+  Serial.println("[+] SMS dispatch command sent.");
 }
